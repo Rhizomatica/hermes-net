@@ -147,51 +147,54 @@ static void extract_email(const char *value, size_t value_len,
     out[j] = '\0';
 }
 
-// Builds "nncp-exec -quiet NODE HANDLER RCPT..." from the uux-style arguments we
-// get from Postfix, eg: -r -n -z -asender - node!crmail (rcpt@domain)
-static void build_nncp_cmd(char *cmd, size_t cmd_size, int argc, char *argv[], int arg_start)
+// Builds the argument vector for "nncp-exec -quiet NODE HANDLER RCPT..." from
+// the uux-style arguments we get from Postfix, eg:
+//   -r -n -z -asender - node!crmail (rcpt@domain)
+// cmd_argv needs room for argc + 4 pointers.  The strings are allocated and
+// stay valid until the process exits.  Returns false if there is no node.
+static bool build_nncp_argv(char **cmd_argv, int argc, char *argv[], int arg_start)
 {
-    char node[S_BUF] = "";
-    char handler[S_BUF] = "";
-    size_t used;
-
-    snprintf(cmd, cmd_size, "nncp-exec -quiet");
+    char *node = NULL;
+    char *handler = NULL;
+    int n = 0;
 
     for (int i = arg_start; i < argc; i++)
     {
         char *bang = strchr(argv[i], '!');
 
-        if (bang == NULL || node[0] != 0)
+        if (bang == NULL || node != NULL)
             continue;
 
-        size_t node_size = bang - argv[i];
-        if (node_size >= sizeof(node))
-            node_size = sizeof(node) - 1;
-        memcpy(node, argv[i], node_size);
-        node[node_size] = 0;
-        snprintf(handler, sizeof(handler), "%s", bang + 1);
+        node = strndup(argv[i], bang - argv[i]);
+        handler = strdup(bang + 1);
     }
 
-    used = strlen(cmd);
-    snprintf(cmd + used, cmd_size - used, " %s %s", node, handler);
+    if (node == NULL || handler == NULL || node[0] == 0 || handler[0] == 0)
+        return false;
+
+    cmd_argv[n++] = "nncp-exec";
+    cmd_argv[n++] = "-quiet";
+    cmd_argv[n++] = node;
+    cmd_argv[n++] = handler;
 
     // the recipients are the arguments in parentheses
     for (int i = arg_start; i < argc; i++)
     {
-        char rcpt[S_BUF];
-        char *close_par;
-
         if (argv[i][0] != '(')
             continue;
 
-        snprintf(rcpt, sizeof(rcpt), "%s", argv[i] + 1);
-        close_par = strchr(rcpt, ')');
+        char *rcpt = strdup(argv[i] + 1);
+        if (rcpt == NULL)
+            return false;
+        char *close_par = strchr(rcpt, ')');
         if (close_par)
             *close_par = 0;
 
-        used = strlen(cmd);
-        snprintf(cmd + used, cmd_size - used, " '%s'", rcpt);
+        cmd_argv[n++] = rcpt;
     }
+
+    cmd_argv[n] = NULL;
+    return true;
 }
 
 // NNCP packets are encrypted, so the queue tells us nothing about the mail
@@ -260,13 +263,14 @@ static void write_nncp_job_index(const char *node, const char *from,
  * caller exits EX_TEMPFAIL, which Postfix's pipe(8) turns into "defer and
  * retry". The exit status used to be ignored, so a message nncp-exec had
  * refused was reported as delivered and lost. */
-static bool feed_transport(const char *cmd, const char *head,
+static bool feed_transport(char *const cmd_argv[], const char *head,
                            const void *data, size_t len)
 {
-    FILE *fp = popen(cmd, "w");
+    pid_t pid;
+    FILE *fp = uuxcomp_popen_argv(cmd_argv, &pid);
     if (fp == NULL)
     {
-        fprintf(stderr, "uuxcomp: cannot run: %s\n", cmd);
+        fprintf(stderr, "uuxcomp: cannot run: %s\n", cmd_argv[0]);
         return false;
     }
 
@@ -277,10 +281,10 @@ static bool feed_transport(const char *cmd, const char *head,
     if (len && fwrite(data, 1, len, fp) != len)
         ok = false;
 
-    int status = pclose(fp);
+    int status = uuxcomp_pclose_argv(fp, pid);
     if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
     {
-        fprintf(stderr, "uuxcomp: transport failed (status %d): %s\n", status, cmd);
+        fprintf(stderr, "uuxcomp: transport failed (status %d): %s\n", status, cmd_argv[0]);
         ok = false;
     }
     if (!ok)
@@ -524,8 +528,9 @@ int main (int argc, char *argv[])
         fprintf(debug_output, "SMS/message for '%s'.\n", sms_sender);
         free(new_headers);
 
-        const char *sms_cmd = use_nncp ? "nncp-exec -quiet gw dec_message"
-                                       : "uux -r - gw\\!dec_message";
+        static char *const sms_nncp[] = { "nncp-exec", "-quiet", "gw", "dec_message", NULL };
+        static char *const sms_uux[] = { "uux", "-r", "-", "gw!dec_message", NULL };
+        char *const *sms_cmd = use_nncp ? sms_nncp : sms_uux;
         char sms_head[sizeof(sms_sender) + 8];
         snprintf(sms_head, sizeof(sms_head), "From: %s\n", sms_sender);
         bool sent = true;
@@ -826,51 +831,29 @@ int main (int argc, char *argv[])
     const char *send_buf = UUXCOMP_STRIP_COMPRESS ? compressed_message : output_message;
     size_t send_size = UUXCOMP_STRIP_COMPRESS ? compressed_size : message_size;
 
-    char uux_cmd[BUF_SIZE];
-    sprintf(uux_cmd, "uux");
-    for (int i = 1; i < argc; i++)
-    {
-        // do we need to escape "!" and "(" and ")" and other cmd line stuff, like space?
-        // this code just espapes the first occurence
-        strcat(uux_cmd, " ");
-        char *has_bang = strchr(argv[i], '!');
-        char *has_open_par = strchr(argv[i], '(');
-        char *has_close_par = strchr(argv[i], ')');
-
-        if (!has_bang && !has_open_par && !has_close_par)
-            strcat(uux_cmd, argv[i]);
-        else
-        {
-            char temp_buf[BUF_SIZE];
-
-            if (has_bang)
-            {
-                size_t first_part_size = has_bang - argv[i];
-                strncpy(temp_buf, argv[i], first_part_size);
-                strncpy(temp_buf + first_part_size + 1, has_bang ,S_BUF - 1);
-                temp_buf[first_part_size] = '\\';
-            }
-
-            if (has_open_par && has_close_par)
-            {
-                temp_buf[0] = '"';
-                size_t text_size = strlen(argv[i]);
-                strncpy(temp_buf + 1, argv[i], text_size);
-                temp_buf[text_size + 1] = '"';
-                temp_buf[text_size + 2] = 0;
-            }
-
-            strcat(uux_cmd, temp_buf);
-
-        }
-
-    }
-
-
-
+    // The transport is run with an argument vector, never through a shell:
+    // the sender and recipients come from the SMTP envelope, and an address
+    // such as "`cmd`"@example.org is valid and reaches us unchanged.
+    char **cmd_argv = calloc(argc + 4, sizeof(char *));
+    if (cmd_argv == NULL)
+        return EX_TEMPFAIL;
 
     if (use_nncp)
-        build_nncp_cmd(uux_cmd, sizeof(uux_cmd), argc, argv, arg_start);
+    {
+        if (!build_nncp_argv(cmd_argv, argc, argv, arg_start))
+        {
+            fprintf(stderr, "uuxcomp: no node!handler argument for nncp-exec\n");
+            return EX_USAGE;
+        }
+    }
+    else
+    {
+        int n = 0;
+        cmd_argv[n++] = "uux";
+        for (int i = arg_start; i < argc; i++)
+            cmd_argv[n++] = argv[i];
+        cmd_argv[n] = NULL;
+    }
 
 #if DEBUG_MODE > 1
     // parse command lines
@@ -879,7 +862,9 @@ int main (int argc, char *argv[])
         fprintf(debug_output, "input arg[%d]:%s\n", i, argv[i]);
     }
     fprintf(debug_output, "\n\n---cmd:\n");
-    fprintf(debug_output, uux_cmd);
+    for (int i = 0; cmd_argv[i] != NULL; i++)
+        fprintf(debug_output, "%s ", cmd_argv[i]);
+    fprintf(debug_output, "\n");
 
     // message before compression:
     // fwrite(output_message, 1, message_size, debug_output);
@@ -900,7 +885,7 @@ int main (int argc, char *argv[])
 #endif
 
     // write the (compressed) message; on failure the MTA keeps it and retries
-    if (!feed_transport(uux_cmd, NULL, send_buf, send_size))
+    if (!feed_transport(cmd_argv, NULL, send_buf, send_size))
     {
         if (output_message != message_payload)
             free(output_message);

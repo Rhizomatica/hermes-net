@@ -2,6 +2,8 @@
 #define UTILS_H_
 
 #include <stddef.h>
+#include <stdio.h>
+#include <sys/types.h>
 
 
 #define CRLF "\r\n"
@@ -22,6 +24,21 @@ char *uuxcomp_mem_find(const char *haystack, size_t haystack_len,
  * line_break) within the first len bytes of buf.  Returns a pointer to the
  * start of the blank line (the first line_break), or NULL. */
 char *uuxcomp_find_blank_line(const char *buf, size_t len, const char *line_break);
+
+/* Run a program without a shell.  argv[0] is looked up in PATH and every
+ * argv element reaches the program as one argument, untouched: nothing in
+ * an e-mail address is ever parsed by /bin/sh. */
+
+/* popen(..., "w") work-alike: returns a stream connected to the program's
+ * stdin and stores the child's pid in *pid, or returns NULL. */
+FILE *uuxcomp_popen_argv(char *const argv[], pid_t *pid);
+
+/* Close the stream and wait for the child; returns its wait status, or -1. */
+int uuxcomp_pclose_argv(FILE *fp, pid_t pid);
+
+/* Run the program with stdin read from stdin_path and wait for it; returns
+ * its wait status, or -1. */
+int uuxcomp_run_argv(char *const argv[], const char *stdin_path);
 
 
 #endif // UTILS_H_

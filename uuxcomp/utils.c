@@ -1,6 +1,11 @@
 #include "utils.h"
 
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/wait.h>
 
 
 char *uuxcomp_determine_linebreak(const char *s) {
@@ -44,4 +49,87 @@ char *uuxcomp_find_blank_line(const char *buf, size_t len, const char *line_brea
             return (char *)(buf + i);
     }
     return NULL;
+}
+
+static int wait_child(pid_t pid)
+{
+    int status;
+
+    while (waitpid(pid, &status, 0) == -1)
+    {
+        if (errno != EINTR)
+            return -1;
+    }
+    return status;
+}
+
+FILE *uuxcomp_popen_argv(char *const argv[], pid_t *pid)
+{
+    int fds[2];
+
+    if (pipe(fds) != 0)
+        return NULL;
+
+    *pid = fork();
+    if (*pid == -1)
+    {
+        close(fds[0]);
+        close(fds[1]);
+        return NULL;
+    }
+
+    if (*pid == 0)
+    {
+        close(fds[1]);
+        if (fds[0] != STDIN_FILENO)
+        {
+            dup2(fds[0], STDIN_FILENO);
+            close(fds[0]);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    close(fds[0]);
+    FILE *fp = fdopen(fds[1], "w");
+    if (fp == NULL)
+    {
+        close(fds[1]);
+        wait_child(*pid);
+    }
+    return fp;
+}
+
+int uuxcomp_pclose_argv(FILE *fp, pid_t pid)
+{
+    fclose(fp);
+    return wait_child(pid);
+}
+
+int uuxcomp_run_argv(char *const argv[], const char *stdin_path)
+{
+    int in_fd = open(stdin_path, O_RDONLY);
+    if (in_fd == -1)
+        return -1;
+
+    pid_t pid = fork();
+    if (pid == -1)
+    {
+        close(in_fd);
+        return -1;
+    }
+
+    if (pid == 0)
+    {
+        if (in_fd != STDIN_FILENO)
+        {
+            dup2(in_fd, STDIN_FILENO);
+            close(in_fd);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    close(in_fd);
+    return wait_child(pid);
 }

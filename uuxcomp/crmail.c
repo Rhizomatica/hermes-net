@@ -26,6 +26,7 @@
 #include <stdbool.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #include <b64/cencode.h>
 #include <zlib.h>
@@ -57,7 +58,6 @@ int main (int argc, char *argv[])
     // Variables declaration
     char decode_cmd[MAX_FILENAME];
     char *blob;
-    char rmail_cmd[MAX_FILENAME];
 
     struct stat st;
     off_t decoded_media_file_size;
@@ -109,14 +109,23 @@ int main (int argc, char *argv[])
     // over it; keep it NUL-terminated
     message_payload[message_size] = '\0';
 
-    // prepare the rmail command
-    sprintf(rmail_cmd, "(rmail ");
+    // prepare the rmail command.  It is run with an argument vector, never
+    // through a shell: the recipients are whatever the remote side asked for,
+    // and an e-mail address may legally contain shell metacharacters.  An
+    // argument starting with '-' would be read by rmail as an option, so it
+    // is dropped.
+    char **rmail_argv = calloc(argc + 1, sizeof(char *));
+    int rmail_argc = 0;
+    if (rmail_argv == NULL)
+        return EXIT_FAILURE;
+    rmail_argv[rmail_argc++] = "rmail";
     for (int i = 1; i < argc; i++)
     {
-        strcat (rmail_cmd, argv[i]);
-        strcat (rmail_cmd, " ");
+        if (argv[i][0] == '-' || argv[i][0] == 0)
+            continue;
+        rmail_argv[rmail_argc++] = argv[i];
     }
-    sprintf (rmail_cmd+strlen(rmail_cmd), "< %s)", tmp_mail);
+    rmail_argv[rmail_argc] = NULL;
 
 
 #if 0
@@ -375,9 +384,14 @@ int main (int argc, char *argv[])
     free(decoded_media_blob);
 
 send_mail:
-    fprintf(debug_output, "Running: %s\n", rmail_cmd);
+    fprintf(debug_output, "Running:");
+    for (int i = 0; rmail_argv[i] != NULL; i++)
+        fprintf(debug_output, " %s", rmail_argv[i]);
+    fprintf(debug_output, " < %s\n", tmp_mail);
 
-    system(rmail_cmd);
+    int rmail_status = uuxcomp_run_argv(rmail_argv, tmp_mail);
+    if (rmail_status == -1 || !WIFEXITED(rmail_status) || WEXITSTATUS(rmail_status) != 0)
+        fprintf(debug_output, "rmail failed (status %d)\n", rmail_status);
 
     unlink(tmp_mail);
     if ((uint8_t *)blob == message_payload)
