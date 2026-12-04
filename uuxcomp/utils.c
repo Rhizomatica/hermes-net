@@ -51,6 +51,16 @@ char *uuxcomp_find_blank_line(const char *buf, size_t len, const char *line_brea
     return NULL;
 }
 
+bool uuxcomp_safe_address(const char *s)
+{
+    for (const unsigned char *c = (const unsigned char *) s; *c; c++)
+    {
+        if (*c <= ' ' || *c == 0x7f)   // whitespace, controls and DEL
+            return false;
+    }
+    return true;
+}
+
 static int wait_child(pid_t pid)
 {
     int status;

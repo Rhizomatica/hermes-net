@@ -186,7 +186,7 @@ static bool build_nncp_argv(char **cmd_argv, int argc, char *argv[], int arg_sta
         char *rcpt = strdup(argv[i] + 1);
         if (rcpt == NULL)
             return false;
-        char *close_par = strchr(rcpt, ')');
+        char *close_par = strrchr(rcpt, ')');   // the last one: ')' may be in a quoted local part
         if (close_par)
             *close_par = 0;
 
@@ -345,6 +345,27 @@ int main (int argc, char *argv[])
     {
         use_nncp = !strcmp(argv[2], "nncp");
         arg_start = 3;
+    }
+
+    // The envelope sender (-a) and recipients ("(...)") come from SMTP.
+    // Refuse an address the transport would split (uuxcomp_safe_address);
+    // EX_DATAERR makes Postfix bounce the message instead of retrying.
+    for (int i = arg_start; i < argc; i++)
+    {
+        const char *addr = NULL;
+
+        if (!strcmp(argv[i], "-a") && i + 1 < argc)
+            addr = argv[i + 1];
+        else if (!strncmp(argv[i], "-a", 2))
+            addr = argv[i] + 2;
+        else if (argv[i][0] == '(')
+            addr = argv[i] + 1;
+
+        if (addr != NULL && !uuxcomp_safe_address(addr))
+        {
+            fprintf(stderr, "uuxcomp: envelope address with whitespace or control characters refused\n");
+            return EX_DATAERR;
+        }
     }
 
     // dry-run mode: transform stdin and write the result to stdout, without
