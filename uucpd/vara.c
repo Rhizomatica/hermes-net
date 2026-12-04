@@ -152,6 +152,7 @@ void *vara_control_worker_thread_rx(void *conn)
     rhizo_conn *connector = (rhizo_conn *) conn;
     uint8_t rcv_byte;
     uint8_t buffer[1024];
+    bool line_too_long = false;
     int bitrate_index = 0;
     int bitrate = 0;
     float snr = 0.0;
@@ -168,14 +169,21 @@ void *vara_control_worker_thread_rx(void *conn)
             goto exit_local;
         }
 
+        // A control line longer than the buffer is dropped whole: what
+        // the TNC sends is not trusted to fit.
         if (rcv_byte == '\r'){
             buffer[counter] = 0;
             counter = 0;
-            new_cmd = true;
+            new_cmd = !line_too_long;
+            if (line_too_long)
+                fprintf(stderr, "Control line too long, dropped.\n");
+            line_too_long = false;
         }
         else{
-            buffer[counter] = rcv_byte;
-            counter++;
+            if (counter < (int) sizeof(buffer) - 1)
+                buffer[counter++] = rcv_byte;
+            else
+                line_too_long = true;
             new_cmd = false;
         }
 
