@@ -45,6 +45,9 @@
 
 #define BUF_SIZE 4096
 
+// largest decompressed e-mail we accept
+#define MAX_MAIL_SIZE (64 * 1024 * 1024)
+
 #define ENC_TYPE_NONE 0
 #define ENC_TYPE_AUDIO_LPCNET 1
 #define ENC_TYPE_AUDIO_NESC 2
@@ -154,27 +157,58 @@ int main (int argc, char *argv[])
     fprintf(debug_output, "Daemon creation succeed!\n");
 
 
-    // if XZ
-    // xz magic is: FD 37 7A 58  5A
-    if (message_payload[0] == 0xfd && message_payload[1] == 0x37 && message_payload[2] == 0x7a && message_payload[3] == 0x58 && message_payload[4] == 0x5a)
+    // The payload comes from the remote side: never trust the sizes it
+    // declares.  An unreadable size, or one above MAX_MAIL_SIZE, drops the
+    // message; the decoders are bounded by the buffer we give them.
+    // xz magic is: FD 37 7A 58 5A
+    if (message_size >= 6 && message_payload[0] == 0xfd && message_payload[1] == 0x37 && message_payload[2] == 0x7a && message_payload[3] == 0x58 && message_payload[4] == 0x5a)
     {
         file_size = get_uncompressed_size(message_payload, message_size);
 
-        fprintf(debug_output, "decompressed size = %lu\n", file_size);
+        fprintf(debug_output, "decompressed size = %zu\n", file_size);
+
+        if (file_size == (size_t) -1 || file_size > MAX_MAIL_SIZE)
+        {
+            fprintf(debug_output, "Bad or too large xz payload, dropping it.\n");
+            free(message_payload);
+            return EXIT_FAILURE;
+        }
 
         blob = malloc(file_size + 1);
-
-        xz_decompress((uint8_t *) blob, &file_size, message_payload, message_size);
+        if (blob == NULL ||
+            !xz_decompress((uint8_t *) blob, &file_size, message_payload, message_size))
+        {
+            fprintf(debug_output, "xz decompression failed, dropping the message.\n");
+            free(blob);
+            free(message_payload);
+            return EXIT_FAILURE;
+        }
         blob[file_size] = '\0';                 // decompressed mail is parsed as a string
     }
-    else if (message_payload[0] == 0x1f && message_payload[1] == 0x8B)
+    else if (message_size >= 18 && message_payload[0] == 0x1f && message_payload[1] == 0x8B)
     {
         // the uncompressed size of of the gunzip is expressed in the last 4 bytes of the file...
-        file_size = ((size_t)(message_payload[message_size - 1]) << 24 | (size_t)(message_payload[message_size - 2] << 16) | (size_t)(message_payload[message_size - 3] << 8) | (size_t)(message_payload[message_size - 4]));
+        file_size = (size_t) message_payload[message_size - 1] << 24 |
+                    (size_t) message_payload[message_size - 2] << 16 |
+                    (size_t) message_payload[message_size - 3] << 8 |
+                    (size_t) message_payload[message_size - 4];
+
+        if (file_size > MAX_MAIL_SIZE)
+        {
+            fprintf(debug_output, "gz payload too large, dropping it.\n");
+            free(message_payload);
+            return EXIT_FAILURE;
+        }
 
         blob = malloc(file_size + 1);
-
-        gz_decompress(message_payload, message_size, (uint8_t *) blob, &file_size);
+        if (blob == NULL ||
+            !gz_decompress(message_payload, message_size, (uint8_t *) blob, &file_size))
+        {
+            fprintf(debug_output, "gz decompression failed, dropping the message.\n");
+            free(blob);
+            free(message_payload);
+            return EXIT_FAILURE;
+        }
         blob[file_size] = '\0';                 // decompressed mail is parsed as a string
     }
     else
@@ -191,14 +225,19 @@ int main (int argc, char *argv[])
     // add:
     // Chat-Version: 1.0
     char *line_break = uuxcomp_determine_linebreak(blob);
+    if (line_break == NULL)
+        line_break = LF;
     char new_header[512];
     sprintf(new_header,"Chat-Version: 1.0%s",line_break);
     int new_header_size = strlen(new_header);
 
-    if (!strstr(blob, new_header))
+    char *first_break = strstr(blob, line_break);
+
+    // a payload without a line break has no header to extend
+    if (first_break != NULL && !strstr(blob, new_header))
     {
 
-        char *msg_payload = strstr(blob, line_break) + strlen(line_break);
+        char *msg_payload = first_break + strlen(line_break);
         int first_line_size = file_size - strlen(msg_payload);
 
         char *edited_message = malloc(file_size + new_header_size + 1);
@@ -206,6 +245,8 @@ int main (int argc, char *argv[])
         memcpy(edited_message + first_line_size, new_header, new_header_size);
         memcpy(edited_message + first_line_size + new_header_size, msg_payload, strlen(msg_payload));
         edited_message[file_size + new_header_size] = '\0';
+        if ((uint8_t *)blob == message_payload)
+            message_payload = NULL;         // forwarded as is: blob was the payload
         free(blob);
         blob = edited_message;
         file_size += new_header_size;
@@ -394,15 +435,9 @@ send_mail:
         fprintf(debug_output, "rmail failed (status %d)\n", rmail_status);
 
     unlink(tmp_mail);
-    if ((uint8_t *)blob == message_payload)
-    {
-        free(blob);
-    }
-    else
-    {
+    if ((uint8_t *)blob != message_payload)
         free(message_payload);
-        free(blob);
-    }
+    free(blob);
 
     return EXIT_SUCCESS;
 }
