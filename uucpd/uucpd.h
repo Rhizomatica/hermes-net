@@ -83,6 +83,8 @@ typedef struct{
     atomic_bool waiting_for_connection;
     atomic_bool clean_buffers;
     atomic_bool uucico_active;
+    /* Kernel-owned bridge lifetime; set once during connector initialization. */
+    int bridge_semid;
     atomic_bool send_break;
 
     atomic_int session_counter_read;

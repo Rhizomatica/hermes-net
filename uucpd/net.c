@@ -39,6 +39,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <errno.h>
 
 #include "net.h"
 
@@ -71,7 +72,9 @@ bool tcp_read(int sockt, uint8_t *buffer, size_t rx_size){
         int trx_size = (rx_size - rcv_counter > TCP_BLOCK)? TCP_BLOCK : rx_size - rcv_counter;
 
         len = recv(sockt, buffer + rcv_counter, trx_size, 0);
-        if (len == 0){
+        if (len < 0 && errno == EINTR)
+            continue;
+        if (len <= 0){
             fprintf(stderr, "tcp_read: socket read error.\n");
             return false;
         }

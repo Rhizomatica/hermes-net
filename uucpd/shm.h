@@ -27,11 +27,19 @@
 #include <inttypes.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
+#include <sys/sem.h>
 #include <stdbool.h>
 
 #define SYSV_SHM_KEY_STR 66664 // key for the rhizo_conn struct
 #define SYSV_SHM_KEY_IB 66666 //  in buffer key (key+1 is also used)
 #define SYSV_SHM_KEY_OB 66668 // out buffer key (key+1 is also used)
+#define SYSV_SEM_KEY_BRIDGE 66670
+
+/* One bridge per connector; SEM_UNDO releases its claim on process death. */
+int bridge_startup(key_t key);
+bool bridge_claim(int semid);
+void bridge_release(int semid);
+bool bridge_busy(int semid);
 
 bool shm_is_created(key_t key, size_t size);
 
