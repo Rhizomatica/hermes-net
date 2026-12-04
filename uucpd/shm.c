@@ -54,6 +54,50 @@
 
 #include "shm.h"
 
+int bridge_startup(key_t key)
+{
+    /* Slot 0 protects bridges/rings; slot 1 belongs to the daemon for its
+     * lifetime. Never remove/reinitialize an existing set: SEM_UNDO claims
+     * may belong to a surviving uuport or another live daemon. */
+    int semid = semget(key, 2, 0666 | IPC_CREAT | IPC_EXCL);
+    if (semid >= 0) {
+        unsigned short values[2] = {1, 1};
+        union { int val; struct semid_ds *buf; unsigned short *array; } arg;
+        arg.array = values;
+        if (semctl(semid, 0, SETALL, arg) < 0)
+            return -1;
+    } else if (errno == EEXIST) {
+        semid = semget(key, 2, 0);
+    }
+    if (semid < 0)
+        return -1;
+    struct sembuf claim[2] = {
+        {0, -1, SEM_UNDO | IPC_NOWAIT},
+        {1, -1, SEM_UNDO | IPC_NOWAIT}
+    };
+    if (semop(semid, claim, 2) < 0)
+        return -1;
+    return semid;
+}
+
+bool bridge_claim(int semid)
+{
+    struct sembuf op = {0, -1, SEM_UNDO | IPC_NOWAIT};
+    return semop(semid, &op, 1) == 0;
+}
+
+void bridge_release(int semid)
+{
+    struct sembuf op = {0, 1, SEM_UNDO | IPC_NOWAIT};
+    semop(semid, &op, 1);
+}
+
+bool bridge_busy(int semid)
+{
+    /* An invalid semaphore is not permission to reuse the rings. */
+    return semctl(semid, 0, GETVAL) != 1;
+}
+
 bool shm_is_created(key_t key, size_t size)
 {
     int shmid = shmget(key, size, 0);

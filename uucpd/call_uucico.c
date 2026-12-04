@@ -50,15 +50,20 @@
 #include <grp.h>
 
 #include "call_uucico.h"
+#include "shm.h"
 
 bool call_uucico(rhizo_conn *connector){
 
+    if (!bridge_claim(connector->bridge_semid))
+        return false;
+    if (connector->clean_buffers || connector->shutdown) {
+        bridge_release(connector->bridge_semid);
+        return false;
+    }
+
     fprintf(stderr, "call_uucico: Sending signal to start uucico!\n");
 
-    if (connector->uucico_active == true)
-        fprintf(stderr, "Warning: trying to activate already active uucico!\n");
-    else
-        connector->uucico_active = true;
+    connector->uucico_active = true;
 
     return true;
 }
@@ -66,7 +71,7 @@ bool call_uucico(rhizo_conn *connector){
 void *uucico_thread(void *conn){
     rhizo_conn *connector = conn;
     pid_t pid;
-    int st;
+    int st = 0;
 
     // set some file descriptors as in in.uucpd...
     // use 2 pipe() to create the fds for I/O
@@ -77,8 +82,10 @@ void *uucico_thread(void *conn){
 
     while (connector->shutdown == false)
     {
-        while (connector->uucico_active == false)
+        while (!connector->uucico_active && !connector->shutdown)
             usleep(100000); // 0.1s
+        if (connector->shutdown && !connector->uucico_active)
+            break;
 
         fprintf(stderr, "uucico_thread: session started!\n");
 
@@ -93,12 +100,21 @@ void *uucico_thread(void *conn){
         pthread_t tid2;
         pthread_create(&tid2, NULL, uucico_write_thread, (void *) connector);
 
+        /* A retiring pre-exec child must not run uucpd's inherited SIGTERM
+         * handler and change the parent's shared connector state. */
+        sigset_t blocked, saved;
+        sigemptyset(&blocked);
+        sigaddset(&blocked, SIGTERM);
+        bool masked = pthread_sigmask(SIG_BLOCK, &blocked, &saved) == 0;
+        pid = masked ? fork() : -1;
         // parent
-        if ((pid = fork()) != 0)
+        if (pid != 0)
         {
+            if (masked)
+                pthread_sigmask(SIG_SETMASK, &saved, NULL);
             if (pid < 0) {
                 fprintf(stderr, "fork() error.\n");
-                return NULL;
+                connector->clean_buffers = true;
             }
 
             close(connector->pipefd1[0]);
@@ -106,8 +122,17 @@ void *uucico_thread(void *conn){
 
             // pthread_create the two threads which does the job of reading / writing from/to buffers and fds...
 
-            while(wait(&st) != pid);
-            if ( WIFEXITED(st) ){
+            /* Also catches retirement before the child has exec'ed uucico. */
+            pid_t done = -1;
+            while (pid > 0) {
+                done = waitpid(pid, &st, WNOHANG);
+                if (done == pid || (done < 0 && errno != EINTR))
+                    break;
+                if (connector->clean_buffers || connector->shutdown)
+                    kill(pid, SIGTERM);
+                usleep(100000);
+            }
+            if (pid > 0 && done == pid && WIFEXITED(st)){
                 fprintf(stderr, "uucico child exec exited with status = %d\n", WEXITSTATUS(st));
                 // uucico ended!
                 // we should disconnect here!
@@ -128,12 +153,15 @@ void *uucico_thread(void *conn){
 
             connector->send_break = true;
             connector->uucico_active = false;
+            bridge_release(connector->bridge_semid);
 
             fprintf(stderr, "uucico_thread: session ended!\n");
             continue;
         }
 
         // this is the child (uucico)
+        signal(SIGTERM, SIG_DFL);
+        pthread_sigmask(SIG_SETMASK, &saved, NULL);
         close(0);
         close(1);
         close(2);
@@ -206,7 +234,7 @@ void *uucico_read_thread(void *conn)
     int bytes_pipe = 0;
     uint8_t buffer[BUFFER_SIZE];
 
-    while(running)
+    while(running && !connector->clean_buffers && !connector->shutdown)
     {
         ioctl(connector->pipefd2[0], FIONREAD, &bytes_pipe);
 //        fprintf(stderr, "trying to read from uucico %d bytes!\n", bytes_pipe);
@@ -217,18 +245,25 @@ void *uucico_read_thread(void *conn)
             bytes_pipe = 1; // so we block in read() in case of no data to read
 
         // workaround to make protocol 'y' work better
-        while (circular_buf_size(connector->in_buffer) > BUFFER_SIZE/2)
+        while (!connector->clean_buffers && !connector->shutdown &&
+               circular_buf_size(connector->in_buffer) > BUFFER_SIZE/2)
         {
             bytes_pipe = 1; // slow down...
             usleep(100000); // 0.1s
         }
 
+        if (connector->clean_buffers || connector->shutdown)
+            break;
+
         num_read = read(connector->pipefd2[0], buffer, bytes_pipe);
 
         if (num_read > 0)
         {
-            while (circular_buf_free_size(connector->in_buffer) < num_read)
+            while (!connector->clean_buffers && !connector->shutdown &&
+                   circular_buf_free_size(connector->in_buffer) < num_read)
                 usleep(20000);
+            if (connector->clean_buffers || connector->shutdown)
+                break;
             circular_buf_put_range(connector->in_buffer, buffer, num_read);
         }
         if (num_read == 0)
@@ -256,7 +291,7 @@ void *uucico_write_thread(void *conn) {
     int num_written = 0;
     uint8_t buffer[BUFFER_SIZE];
 
-    while (running)
+    while (running && !connector->clean_buffers && !connector->shutdown)
     {
         bytes_to_read = circular_buf_size(connector->out_buffer);
         if (bytes_to_read == 0)
