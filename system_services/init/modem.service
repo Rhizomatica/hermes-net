@@ -16,7 +16,12 @@ Type=exec
 User=root
 Group=root
 ExecStartPre=-/usr/lib/hermes-net/wait_radio_audio.sh
-ExecStart=/usr/bin/mercury -v -C /etc/mercury/mercury.ini
+# The mercury.ini the installer writes, named so a stray mercury.ini in the
+# working directory or root's ~/.config cannot take its place; the same file
+# and options as Mercury run inside hermes-radio-daemon (its mercury_config
+# and mercury_args).  No -v: Mercury's debug output is for a debugging
+# session (a drop-in), not a station's journal.
+ExecStart=/usr/bin/mercury -C /etc/mercury/mercury.ini
 KillSignal=SIGTERM
 IgnoreSIGPIPE=no
 Restart=always
