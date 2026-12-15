@@ -93,6 +93,13 @@ UUCPD is composed by a control daemon, uucpd, which transports uucp payload
 between uucico and the HF modem. It also contains uuport, a tool to be used in a uucico
 port in pipe mode to connect uucico to the uucpd daemon.
 
+uucpd works with a stock Taylor UUCP. For the **fast track** (uucpd's `-F`, the
+pre-agreed startup that cuts the UUCP handshake from six HF line turnarounds to two),
+and for uucpd's status messages (`-m`), use Rhizomatica's modified UUCP:
+https://github.com/Rhizomatica/uucp (Debian packages for amd64 and arm64 at
+https://debian.hermes.radio). How to enable it, and in what order across a network, is in
+[uucpd/README.md](uucpd/README.md#pre-agreed-startup--f).
+
 ## system_scripts
 
 Core scripts which performance many different tasks in network orchestration,
