@@ -53,7 +53,10 @@ uuport: uuport.o shm.o circular_buffer.o
 	$(CC) $(CFLAGS) -o $@ $^
 
 
-.PHONY: clean install doc
+.PHONY: clean install doc check-session
+check-session: all
+	python3 tests/session.py $(SESSION_FLAGS)
+
 install: uucpd uuport
 	install -D uucpd $(DESTDIR)$(prefix)/bin/uucpd
 	install -D uuport $(DESTDIR)$(prefix)/bin/uuport

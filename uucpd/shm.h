@@ -36,10 +36,10 @@
 #define SYSV_SEM_KEY_BRIDGE 66670
 
 /* One bridge per connector; SEM_UNDO releases its claim on process death. */
-int bridge_startup(key_t key);
-bool bridge_claim(int semid);
-void bridge_release(int semid);
-bool bridge_busy(int semid);
+bool bridge_startup(key_t key);
+bool bridge_open(key_t key);
+bool bridge_claim(void);
+void bridge_release(void);
 
 bool shm_is_created(key_t key, size_t size);
 

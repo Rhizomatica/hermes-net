@@ -107,9 +107,7 @@ void *modem_thread(void *conn)
     return NULL;
 }
 
-bool initialize_connector(rhizo_conn *connector, int bridge_semid){
-
-    connector->bridge_semid = bridge_semid;
+bool initialize_connector(rhizo_conn *connector){
 
     connector->in_buffer = circular_buf_init_shm(INTERNAL_BUFFER_SIZE,  SYSV_SHM_KEY_IB);
     connector->out_buffer = circular_buf_init_shm(INTERNAL_BUFFER_SIZE, SYSV_SHM_KEY_OB);
@@ -236,8 +234,7 @@ int main (int argc, char *argv[])
 
     /* Claim startup BEFORE replacing any shared connector/rings. Refuse a
      * restart while a surviving bridge or daemon still owns its claim. */
-    int bridge_semid = bridge_startup(SYSV_SEM_KEY_BRIDGE);
-    if (bridge_semid < 0) {
+    if (!bridge_startup(SYSV_SEM_KEY_BRIDGE)) {
         fprintf(stderr, "Bridge/daemon still active or semaphore unavailable; refusing startup.\n");
         return EXIT_FAILURE;
     }
@@ -247,16 +244,18 @@ int main (int argc, char *argv[])
         fprintf(stderr, "Connector SHM is already created!\nDestroying it and creating again.\n");
         shm_destroy(SYSV_SHM_KEY_STR, sizeof(rhizo_conn));
     }
-    shm_create(SYSV_SHM_KEY_STR, sizeof(rhizo_conn));
+    if (!shm_create(SYSV_SHM_KEY_STR, sizeof(rhizo_conn))) {
+        perror("Creating connector SHM");
+        return EXIT_FAILURE;
+    }
 
     connector = shm_attach(SYSV_SHM_KEY_STR, sizeof(rhizo_conn));
     tmp_conn = connector;
 
-    if (!connector || !initialize_connector(connector, bridge_semid)) {
+    if (!connector || !initialize_connector(connector)) {
         fprintf(stderr, "Connector initialization failed.\n");
         return EXIT_FAILURE;
     }
-    bridge_release(bridge_semid); /* retain the daemon slot until process exit */
 
     int opt;
     while ((opt = getopt(argc, argv, "hlFmc:d:p:a:t:f:o:r:s:")) != -1)
@@ -366,6 +365,7 @@ int main (int argc, char *argv[])
     pthread_t tid;
     pthread_create(&tid, NULL, uucico_thread, (void *) connector);
 
+    bridge_release(); /* Configuration and rings ready. Keep the daemon slot. */
     modem_thread((void *) connector);
     fprintf(stderr, "Modem connection lost.\n");
 

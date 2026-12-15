@@ -37,6 +37,7 @@
 #include <stdbool.h>
 #include <unistd.h>
 #include <signal.h>
+#include <time.h>
 #include <poll.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -70,7 +71,6 @@ void *read_thread(void *conn)
     int bytes_written = 0;
     int timeout_counter = TIMEOUT;
 
-    running_read = true;
     while (running_read && !stop_requested && !connector->shutdown && !connector->clean_buffers)
     {
         if (connector->connected == false)
@@ -196,6 +196,51 @@ void finish(int s){
 }
 
 
+/* A reciprocal call can start while the modem is still tearing down the
+ * last one. Never sleep holding the bridge or retain a mapping across a
+ * daemon restart. A waiter must leave the previous session untouched. */
+static rhizo_conn *wait_for_bridge(void)
+{
+    if (!bridge_open(SYSV_SEM_KEY_BRIDGE)) {
+        perror("uuport: cannot open uucpd bridge");
+        return NULL;
+    }
+    struct timespec deadline, now;
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) < 0)
+        return NULL;
+    deadline.tv_sec += 60;
+    while (!stop_requested) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+            return NULL;
+        if (now.tv_sec > deadline.tv_sec ||
+            (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+            fprintf(stderr, "uuport: link still busy after 60 seconds.\n");
+            return NULL;
+        }
+        if (bridge_claim()) {
+            rhizo_conn *conn = shm_attach(SYSV_SHM_KEY_STR, sizeof(*conn));
+            if (!conn) {
+                perror("uuport: cannot attach connector");
+                bridge_release();
+                return NULL;
+            }
+            bool stopped = conn->shutdown || stop_requested;
+            if (!stopped && !conn->clean_buffers && !conn->uucico_active &&
+                !conn->connected && !conn->waiting_for_connection)
+                return conn;
+            shmdt(conn);
+            bridge_release();
+            if (stopped)
+                return NULL;
+        } else if (errno != EAGAIN && errno != EINTR) {
+            perror("uuport: cannot claim bridge");
+            return NULL;
+        }
+        usleep(100000);
+    }
+    return NULL;
+}
+
 int main (int argc, char *argv[])
 {
     rhizo_conn *connector = NULL;
@@ -243,26 +288,9 @@ int main (int argc, char *argv[])
         }
     }
 
-    if (shm_is_created(SYSV_SHM_KEY_STR, sizeof(rhizo_conn)) == false)
-    {
-        fprintf(stderr, "Connector SHM not created. Is uuardopd running?\n");
+    connector = wait_for_bridge();
+    if (!connector)
         return EXIT_FAILURE;
-    }
-    connector = shm_attach(SYSV_SHM_KEY_STR, sizeof(rhizo_conn));
-
-    /* Claim before checking retirement. A rejected entrant touches no rings
-     * and must not request cleanup after the previous session has retired.
-     * The bridge supersedes PR #31's clean_buffers/uucico_active startup wait:
-     * a session still holding the link holds the bridge, so the claim fails. */
-    if (!bridge_claim(connector->bridge_semid))
-    {
-        fprintf(stderr, "uuport: another session still holds the link. Exiting.\n");
-        return EXIT_FAILURE;
-    }
-    if (connector->shutdown || connector->clean_buffers || stop_requested) {
-        bridge_release(connector->bridge_semid);
-        return EXIT_FAILURE;
-    }
 
     connector->in_buffer_p = circular_buf_connect_shm(INTERNAL_BUFFER_SIZE, SYSV_SHM_KEY_IB);
     connector->out_buffer_p = circular_buf_connect_shm(INTERNAL_BUFFER_SIZE, SYSV_SHM_KEY_OB);
@@ -290,6 +318,8 @@ int main (int argc, char *argv[])
     pthread_t tid;
     int result = EXIT_FAILURE;
     int input_flags = fcntl(0, F_GETFL), output_flags = fcntl(1, F_GETFL);
+    /* The writer may see EOF before read_thread even starts. */
+    running_read = true;
     running_write = true;
     if (input_flags >= 0 && output_flags >= 0 &&
         fcntl(0, F_SETFL, input_flags | O_NONBLOCK) == 0 &&
@@ -303,7 +333,7 @@ int main (int argc, char *argv[])
 
     connector->clean_buffers = true;
     /* This acknowledgment is the last shared-state write of this bridge. */
-    bridge_release(connector->bridge_semid);
+    bridge_release();
     fclose(log_fd);
     return result;
 }

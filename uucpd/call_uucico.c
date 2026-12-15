@@ -54,10 +54,10 @@
 
 bool call_uucico(rhizo_conn *connector){
 
-    if (!bridge_claim(connector->bridge_semid))
+    if (!bridge_claim())
         return false;
     if (connector->clean_buffers || connector->shutdown) {
-        bridge_release(connector->bridge_semid);
+        bridge_release();
         return false;
     }
 
@@ -153,7 +153,7 @@ void *uucico_thread(void *conn){
 
             connector->send_break = true;
             connector->uucico_active = false;
-            bridge_release(connector->bridge_semid);
+            bridge_release();
 
             fprintf(stderr, "uucico_thread: session ended!\n");
             continue;

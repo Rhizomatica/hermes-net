@@ -83,17 +83,25 @@ static bool vara_discard_stale_data(rhizo_conn *connector)
     return false;
 }
 
-// A DISCONNECT we sent, and when: the next DISCONNECTED from the TNC ends that
-// session's teardown, not a session that may have started since.  Private to
-// uucpd's control threads, so it lives here and not in the shared rhizo_conn.
-static atomic_bool disconnect_pending = false;
-static atomic_long disconnect_sent = 0;
+/* Protected by vara_rx_mutex. A CONNECTED during cleanup needs its own
+ * DISCONNECT, but repeated notifications must not postpone the watchdog. */
+static bool disconnect_pending;
+static int64_t disconnect_sent;
+static int64_t last_disconnect;
 
-// Set when the TNC ends a live session (the peer disconnected, or the link
-// was lost): the local uucico and uuport may still run and must be stopped.
-// When the session ended on its own (uuport or the called uucico exited),
-// they are gone already, and a killall would hit the next session's instead.
-static atomic_bool kill_session = false;
+static int64_t monotonic_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void mark_disconnect_pending(void)
+{
+    if (!disconnect_pending)
+        disconnect_sent = monotonic_ms();
+    disconnect_pending = true;
+}
 
 void *vara_data_worker_thread_tx(void *conn)
 {
@@ -234,13 +242,10 @@ void *vara_control_worker_thread_rx(void *conn)
                 pthread_mutex_lock(&vara_rx_mutex);
                 fprintf(stderr, "TNC: %s\n", buffer);
 
-                // The end of a teardown we started: the session is already
-                // cleaned up, and a new uucico may be running and queueing
-                // its data.  Only drop what the old peer sent after our
-                // DISCONNECT; tearing down again would kill the new session.
+                last_disconnect = monotonic_ms();
+                /* The cleanup thread owns the final drain and ring reset. */
                 if (disconnect_pending)
                 {
-                    circular_buf_reset(connector->out_buffer);
                     disconnect_pending = false;
                     connector->connected = false;
                     connected_led_off(connector->serial_fd, connector->radio_type);
@@ -269,7 +274,6 @@ void *vara_control_worker_thread_rx(void *conn)
                 modem_bytes_received(connector->bytes_received, connector->radio_type);
                 modem_bytes_transmitted(connector->bytes_transmitted, connector->radio_type);
 
-                kill_session = true;
                 connector->clean_buffers = true;
                 connector->connected = false;
                 connected_led_off(connector->serial_fd, connector->radio_type);
@@ -286,12 +290,11 @@ void *vara_control_worker_thread_rx(void *conn)
                     goto exit_local;
                 }
                 fprintf(stderr, "TNC: %s\n", buffer);
-                // a new link supersedes a teardown the TNC never confirmed
-                disconnect_pending = false;
                 connector->connected = true;
                 /* A new caller must retry after retirement; never let the old
                  * cleanup kill its UUCP process or drain its greeting. */
                 if (connector->clean_buffers) {
+                    mark_disconnect_pending();
                     pthread_mutex_unlock(&vara_rx_mutex);
                     if (!tcp_write(connector->control_socket, (uint8_t *) "DISCONNECT\r", 11))
                         vara_stop(connector);
@@ -432,84 +435,82 @@ void *vara_control_worker_thread_tx(void *conn)
 
         if (connector->clean_buffers == true)
         {
-            if (connector->connected == true && !disconnect_pending)
-            {
+            /* The outgoing uuport exits on clean_buffers. For an incoming
+             * session, uucico_thread stops and reaps its own child. A global
+             * kill here would also terminate the next caller waiting for us. */
+            if (connector->connected) {
                 connector->send_break = false;
                 sleep(1);
-                memset(buffer,0,sizeof(buffer));
-                sprintf(buffer,"DISCONNECT\r");
-                // sprintf(buffer,"ABORT\r"); // shouldn't we use abort here?
-                disconnect_sent = (long) time(NULL);
-                disconnect_pending = true;
-                ret &= tcp_write(connector->control_socket, (uint8_t *)buffer, strlen(buffer));
-                if (!ret) { vara_stop(connector); goto exit_local; }
-                fprintf(stderr, "SENDING DISCONNECT\n");
             }
-            usleep(1200000); // sleep for threads finish their jobs (more than 1s here)
-
-            // Only when the TNC ended a live session: a uucico still running
-            // then belongs to it (it holds the port lock, so no other can
-            // have started).  A session that ended on its own has nothing
-            // left, and a killall would take the next session's uucico,
-            // which a gateway may start within a second.
-            if (kill_session || bridge_busy(connector->bridge_semid))
-            {
-                kill_session = false;
-                system("killall uucico");
-                system("killall uuport");
-            }
-
-            /* Neither bridge may retain bytes or write a late cleanup request
-             * after the rings are reset and the next session is admitted. */
-            while (!connector->shutdown &&
-                   (connector->connected || bridge_busy(connector->bridge_semid))) {
+            int64_t cleanup_started = monotonic_ms();
+            while (!connector->shutdown) {
                 pthread_mutex_lock(&vara_rx_mutex);
-                if (disconnect_pending && (long) time(NULL) - disconnect_sent > 90) {
+                if (connector->connected && !disconnect_pending) {
+                    mark_disconnect_pending();
+                    pthread_mutex_unlock(&vara_rx_mutex);
+                    if (!tcp_write(connector->control_socket, (uint8_t *) "DISCONNECT\r", 11)) {
+                        vara_stop(connector);
+                        goto exit_local;
+                    }
+                    fprintf(stderr, "SENDING DISCONNECT\n");
+                    continue;
+                }
+                int64_t now = monotonic_ms();
+                if (disconnect_pending && now - disconnect_sent >= 90000) {
                     fprintf(stderr, "No DISCONNECTED from the TNC in 90 s, taking the link as down.\n");
                     disconnect_pending = false;
+                    last_disconnect = now;
                     connector->connected = false;
                     connector->waiting_for_connection = false;
                 }
-                pthread_mutex_unlock(&vara_rx_mutex);
-                usleep(100000);
-            }
-
-            usleep(1200000);
-
-            while (!connector->shutdown) {
-                pthread_mutex_lock(&vara_rx_mutex);
-                if (!connector->connected && !bridge_busy(connector->bridge_semid) &&
-                    vara_discard_stale_data(connector)) {
-                    circular_buf_reset(connector->in_buffer);
-                    circular_buf_reset(connector->out_buffer);
-                    ++vara_generation;
-                    connector->buffer_size = 0;
-                    connector->clean_buffers = false;
-                    fprintf(stderr, "Connection cleanup complete.\n");
+                /* An entire rejected call can arrive during this wait.
+                 * Allow 1.2 s for its trailing bytes after the last reply. */
+                if (connector->connected || now - cleanup_started < 1200 ||
+                    now - last_disconnect < 1200) {
                     pthread_mutex_unlock(&vara_rx_mutex);
-                    break;
+                    usleep(100000);
+                    continue;
+                }
+                if (bridge_claim()) {
+                    bool drained = vara_discard_stale_data(connector);
+                    if (drained) {
+                        circular_buf_reset(connector->in_buffer);
+                        circular_buf_reset(connector->out_buffer);
+                        ++vara_generation;
+                        connector->buffer_size = 0;
+                        connector->clean_buffers = false;
+                        fprintf(stderr, "Connection cleanup complete.\n");
+                    }
+                    bridge_release();
+                    pthread_mutex_unlock(&vara_rx_mutex);
+                    if (drained)
+                        break;
+                    usleep(10000);
+                    continue;
+                } else if (errno != EAGAIN && errno != EINTR) {
+                    perror("uucpd: cannot claim bridge for cleanup");
+                    vara_stop(connector);
                 }
                 pthread_mutex_unlock(&vara_rx_mutex);
-                usleep(10000);
+                usleep(100000);
             }
             if (connector->shutdown)
                 goto exit_local;
         }
 
-        // Logic to start a connection
-        // condition for connection: no connection AND something to transmitt AND we did not issue a CONNECT recently
-        if (connector->connected == false &&
-            circular_buf_size(connector->in_buffer) > 0 &&
-            !connector->waiting_for_connection){
-
-            memset(buffer,0,sizeof(buffer));
-            sprintf(buffer,"CONNECT %s %s\r", connector->call_sign,
-                    connector->remote_call_sign);
-            ret &= tcp_write(connector->control_socket, (uint8_t *)buffer, strlen(buffer));
-
-            fprintf(stderr, "CONNECTING... %s\n", buffer);
-
+        /* A loopback TNC can answer before tcp_write returns. Publish the
+         * outgoing call first, so RX cannot mistake it for an incoming one. */
+        pthread_mutex_lock(&vara_rx_mutex);
+        bool dialing = !connector->connected && !connector->waiting_for_connection &&
+                       !connector->clean_buffers && circular_buf_size(connector->in_buffer) > 0;
+        if (dialing) {
             connector->waiting_for_connection = true;
+            sprintf(buffer, "CONNECT %s %s\r", connector->call_sign, connector->remote_call_sign);
+        }
+        pthread_mutex_unlock(&vara_rx_mutex);
+        if (dialing) {
+            ret = tcp_write(connector->control_socket, (uint8_t *)buffer, strlen(buffer));
+            fprintf(stderr, "CONNECTING... %s\n", buffer);
         }
 
         // check lost tcp connection

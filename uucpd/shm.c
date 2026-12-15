@@ -54,7 +54,10 @@
 
 #include "shm.h"
 
-int bridge_startup(key_t key)
+/* Local to each executable. Set once before its worker threads start. */
+static int bridge_semid = -1;
+
+bool bridge_startup(key_t key)
 {
     /* Slot 0 protects bridges/rings; slot 1 belongs to the daemon for its
      * lifetime. Never remove/reinitialize an existing set: SEM_UNDO claims
@@ -65,37 +68,51 @@ int bridge_startup(key_t key)
         union { int val; struct semid_ds *buf; unsigned short *array; } arg;
         arg.array = values;
         if (semctl(semid, 0, SETALL, arg) < 0)
-            return -1;
+            return false;
     } else if (errno == EEXIST) {
         semid = semget(key, 2, 0);
     }
     if (semid < 0)
-        return -1;
+        return false;
     struct sembuf claim[2] = {
         {0, -1, SEM_UNDO | IPC_NOWAIT},
         {1, -1, SEM_UNDO | IPC_NOWAIT}
     };
     if (semop(semid, claim, 2) < 0)
-        return -1;
-    return semid;
+        return false;
+    bridge_semid = semid;
+    return true;
 }
 
-bool bridge_claim(int semid)
+bool bridge_open(key_t key)
 {
-    struct sembuf op = {0, -1, SEM_UNDO | IPC_NOWAIT};
-    return semop(semid, &op, 1) == 0;
+    /* Only the daemon creates or initializes the set. */
+    bridge_semid = semget(key, 2, 0);
+    if (bridge_semid < 0)
+        return false;
+    /* The set persists across exits. Do not wait on a stale connector. */
+    int available = semctl(bridge_semid, 1, GETVAL);
+    if (available > 0)
+        errno = ENOTCONN;
+    return available == 0;
 }
 
-void bridge_release(int semid)
+bool bridge_claim(void)
+{
+    /* Require a live daemon (slot 1 held) in the same operation as taking
+     * the bridge. SEM_UNDO restores slot 1 if the daemon dies. */
+    struct sembuf claim[] = {
+        {1, 0, IPC_NOWAIT},
+        {0, -1, SEM_UNDO | IPC_NOWAIT}
+    };
+    return semop(bridge_semid, claim, 2) == 0;
+}
+
+void bridge_release(void)
 {
     struct sembuf op = {0, 1, SEM_UNDO | IPC_NOWAIT};
-    semop(semid, &op, 1);
-}
-
-bool bridge_busy(int semid)
-{
-    /* An invalid semaphore is not permission to reuse the rings. */
-    return semctl(semid, 0, GETVAL) != 1;
+    if (semop(bridge_semid, &op, 1) < 0)
+        perror("bridge_release");
 }
 
 bool shm_is_created(key_t key, size_t size)
