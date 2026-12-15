@@ -155,7 +155,9 @@ Requirements / notes:
 - The protocol and packet size still come from `/etc/uucp/sys` (`protocol y`,
   `protocol-parameter y packet-size 512`); `-F` changes nothing there.
 - **No login prompt** mode only (do not combine with `uucpd -l`).
-- Requires a uucico with `-Y` support (Rhizomatica uucp 1.07-36 or later; see below).
+- Requires a uucico with `-Y` support: Rhizomatica's modified UUCP, 1.07-36 or later, from
+  https://github.com/Rhizomatica/uucp (Debian packages for amd64 and arm64 at
+  https://debian.hermes.radio). A stock Taylor UUCP has no `-Y`.
 - This mode performs **no UUCP-layer authentication**, exactly like the recommended
   `chat "" \r` no-login configuration it replaces.
 - It is for the HF links only. There is nothing to gain on the TCP uplink to the email
