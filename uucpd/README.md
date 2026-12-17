@@ -22,12 +22,24 @@ buffers. An older experimental one-slot set must be removed with all users
 stopped.
 
 An outgoing `uuport` waits up to 60 seconds for the previous session to finish.
-On VARA and Mercury, cleanup waits for DISCONNECTED (up to 90 seconds), drains
-the data socket and resets the rings before admitting the next caller.
+On VARA and Mercury, local shutdown gives the transmit queue up to 3 seconds
+from the start of cleanup to send the last UUCP bytes, including any partially
+sent chunk. The daemon allows 1 second after the last socket write before
+requesting DISCONNECT. This allows time for the modem to read the data but
+does not guarantee delivery over the air. If the modem stays blocked, the
+daemon logs how many bytes it discards.
+
+A peer disconnect or a new connection rejected during cleanup stops the old
+transmission immediately. After requesting DISCONNECT, cleanup waits up to
+90 seconds for DISCONNECTED, drains the data socket and resets the rings
+before admitting the next caller.
 
 On Linux, `make check-session` runs a loopback test in private IPC and PID
 namespaces. It needs Python 3 and permission to run `unshare -Uripf --mount-proc`.
-Use `make check-session SESSION_FLAGS=--watchdog` to exercise both timeouts.
+The test daemon runs a stand-in for the called `uucico`. The test checks final
+bytes in both directions, backpressure, stale data and daemon restarts.
+Use `make check-session SESSION_FLAGS=--watchdog` to exercise the 60-second
+bridge wait and the 90-second disconnect watchdog.
 
 ## UUCPD Usage
 

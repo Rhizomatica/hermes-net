@@ -55,7 +55,18 @@
 /* uucpd has one modem. Keep this thread lock out of its shared-memory ABI.
  * Serialize receiving/enqueueing, session transitions, and the final drain. */
 static pthread_mutex_t vara_rx_mutex = PTHREAD_MUTEX_INITIALIZER;
-static unsigned long vara_generation;
+/* Only an admitted session can send. Local EOF stops the producer but
+ * leaves its queue drainable. A remote hangup or rejected call closes it
+ * immediately. Keep even a partially sent chunk under vara_rx_mutex. */
+static struct {
+    bool open;
+    uint8_t bytes[BUFFER_SIZE];
+    size_t pending, offset;
+    int64_t last_send;
+} tx;
+
+#define VARA_TX_DRAIN_MS 3000
+#define VARA_TX_SETTLE_MS 1000
 
 static void vara_stop(rhizo_conn *connector)
 {
@@ -100,39 +111,32 @@ static void mark_disconnect_pending(void)
 {
     if (!disconnect_pending)
         disconnect_sent = monotonic_ms();
+    tx.open = false;
     disconnect_pending = true;
 }
 
 void *vara_data_worker_thread_tx(void *conn)
 {
     rhizo_conn *connector = (rhizo_conn *) conn;
-    uint8_t buffer[BUFFER_SIZE];
-    size_t pending = 0, offset = 0;
-    unsigned long generation = 0;
-
     while (!connector->shutdown) {
         pthread_mutex_lock(&vara_rx_mutex);
-        /* Drop bytes held under backpressure when their session retires. */
-        if (generation != vara_generation || connector->clean_buffers || !connector->connected) {
-            pending = offset = 0;
-            generation = vara_generation;
-        }
-        if (connector->connected && !connector->clean_buffers && !connector->shutdown) {
-            if (!pending) {
-                pending = circular_buf_size(connector->in_buffer);
-                if (pending > sizeof(buffer))
-                    pending = sizeof(buffer);
-                if (pending && circular_buf_get_range(connector->in_buffer, buffer, pending) != 0)
-                    pending = 0;
+        if (tx.open && !connector->shutdown) {
+            if (!tx.pending) {
+                tx.offset = 0;
+                tx.pending = circular_buf_size(connector->in_buffer);
+                if (tx.pending > sizeof(tx.bytes))
+                    tx.pending = sizeof(tx.bytes);
+                if (tx.pending && circular_buf_get_range(connector->in_buffer, tx.bytes, tx.pending) != 0)
+                    tx.pending = 0;
             }
-            if (pending && connector->buffer_size + pending <= MAX_VARA_BUFFER) {
-                ssize_t n = send(connector->data_socket, buffer + offset, pending, MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (tx.pending && connector->buffer_size + tx.pending <= MAX_VARA_BUFFER) {
+                ssize_t n = send(connector->data_socket, tx.bytes + tx.offset, tx.pending,
+                                 MSG_DONTWAIT | MSG_NOSIGNAL);
                 if (n > 0) {
-                    offset += n;
-                    pending -= n;
+                    tx.offset += n;
+                    tx.pending -= n;
+                    tx.last_send = monotonic_ms();
                     connector->bytes_buffered_tx += n;
-                    if (!pending)
-                        offset = 0;
                 } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     vara_stop(connector);
                 }
@@ -243,6 +247,7 @@ void *vara_control_worker_thread_rx(void *conn)
                 fprintf(stderr, "TNC: %s\n", buffer);
 
                 last_disconnect = monotonic_ms();
+                tx.open = false;
                 /* The cleanup thread owns the final drain and ring reset. */
                 if (disconnect_pending)
                 {
@@ -290,6 +295,11 @@ void *vara_control_worker_thread_rx(void *conn)
                     goto exit_local;
                 }
                 fprintf(stderr, "TNC: %s\n", buffer);
+                if (connector->connected && !connector->clean_buffers) {
+                    /* A repeated notification must not start a second child. */
+                    pthread_mutex_unlock(&vara_rx_mutex);
+                    continue;
+                }
                 connector->connected = true;
                 /* A new caller must retry after retirement; never let the old
                  * cleanup kill its UUCP process or drain its greeting. */
@@ -301,13 +311,10 @@ void *vara_control_worker_thread_rx(void *conn)
                     continue;
                 }
                 connected_led_on(connector->serial_fd, connector->radio_type);
-                if (connector->waiting_for_connection == false)
-                { // we are receiving a connection... call uucico!
-                    bool retval = call_uucico(connector);
-                    if (retval == false) {
-                        fprintf(stderr, "Error calling call_uucico()!\n");
-                        connector->clean_buffers = true;
-                    }
+                tx.open = connector->waiting_for_connection || call_uucico(connector);
+                if (!tx.open) {
+                    fprintf(stderr, "Error calling call_uucico()!\n");
+                    connector->clean_buffers = true;
                 }
                 connector->waiting_for_connection = false;
                 pthread_mutex_unlock(&vara_rx_mutex);
@@ -438,14 +445,27 @@ void *vara_control_worker_thread_tx(void *conn)
             /* The outgoing uuport exits on clean_buffers. For an incoming
              * session, uucico_thread stops and reaps its own child. A global
              * kill here would also terminate the next caller waiting for us. */
-            if (connector->connected) {
-                connector->send_break = false;
-                sleep(1);
-            }
+            connector->send_break = false;
             int64_t cleanup_started = monotonic_ms();
             while (!connector->shutdown) {
                 pthread_mutex_lock(&vara_rx_mutex);
                 if (connector->connected && !disconnect_pending) {
+                    /* The data and control sockets are independent. Give the
+                     * modem a second after the final send before DISCONNECT.
+                     * Never wait indefinitely for BUFFER or a writable TCP
+                     * socket, and recheck link ownership after every wait. */
+                    int64_t now = monotonic_ms();
+                    size_t queued = tx.pending + circular_buf_size(connector->in_buffer);
+                    if (tx.open && queued && now - cleanup_started >= VARA_TX_DRAIN_MS) {
+                        fprintf(stderr, "VARA TX drain timed out: discarding %zu bytes\n", queued);
+                        tx.open = false;
+                    }
+                    if ((tx.open && queued) ||
+                        (tx.last_send && now - tx.last_send < VARA_TX_SETTLE_MS)) {
+                        pthread_mutex_unlock(&vara_rx_mutex);
+                        usleep(100000);
+                        continue;
+                    }
                     mark_disconnect_pending();
                     pthread_mutex_unlock(&vara_rx_mutex);
                     if (!tcp_write(connector->control_socket, (uint8_t *) "DISCONNECT\r", 11)) {
@@ -476,7 +496,7 @@ void *vara_control_worker_thread_tx(void *conn)
                     if (drained) {
                         circular_buf_reset(connector->in_buffer);
                         circular_buf_reset(connector->out_buffer);
-                        ++vara_generation;
+                        memset(&tx, 0, sizeof(tx));
                         connector->buffer_size = 0;
                         connector->clean_buffers = false;
                         fprintf(stderr, "Connection cleanup complete.\n");

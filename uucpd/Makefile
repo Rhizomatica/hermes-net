@@ -45,7 +45,9 @@ all: uucpd uuport
 %.o : %.c %.h
 	gcc -c $(CFLAGS) $< -o $@
 
-uucpd: ardop.o shm.o net.o circular_buffer.o uucpd.o call_uucico.o serial.o vara.o $(EXTRA_OBJ)
+DAEMON_OBJS = ardop.o shm.o net.o circular_buffer.o uucpd.o serial.o vara.o $(EXTRA_OBJ)
+
+uucpd: $(DAEMON_OBJS) call_uucico.o
 	$(CC) $(CFLAGS) -o $@ $^
 
 
@@ -54,7 +56,10 @@ uuport: uuport.o shm.o circular_buffer.o
 
 
 .PHONY: clean install doc check-session
-check-session: all
+uucpd-session-test: $(DAEMON_OBJS) call_uucico.c call_uucico.h
+	$(CC) $(CFLAGS) -DUUCICO_PATH='"./tests/fake_uucico.sh"' -o $@ $(DAEMON_OBJS) call_uucico.c
+
+check-session: all uucpd-session-test
 	python3 tests/session.py $(SESSION_FLAGS)
 
 install: uucpd uuport
@@ -65,4 +70,4 @@ doc:
 	doxygen doxyfile
 
 clean:
-	rm -rf uucpd uuport *.o $(EXTRA_OBJ) *~ doc
+	rm -rf uucpd uuport uucpd-session-test *.o $(EXTRA_OBJ) *~ doc

@@ -52,6 +52,10 @@
 #include "call_uucico.h"
 #include "shm.h"
 
+#ifndef UUCICO_PATH
+#define UUCICO_PATH "/usr/sbin/uucico"
+#endif
+
 bool call_uucico(rhizo_conn *connector){
 
     if (!bridge_claim())
@@ -138,17 +142,13 @@ void *uucico_thread(void *conn){
                 // we should disconnect here!
             }
 
+            /* The child can exit before the reader has consumed its final
+             * pipe bytes. Keep the parent endpoints valid through EOF. */
+            pthread_join(tid1, NULL);
+            pthread_join(tid2, NULL);
             close(connector->pipefd1[1]);
             close(connector->pipefd2[0]);
 
-//            fprintf(stderr, "uucico before join\n");
-
-            pthread_join(tid1, NULL);
-            pthread_join(tid2, NULL);
-
-//            fprintf(stderr, "uucico after join\n");
-
-            // usleep(2000000); // 2s for the system to cool down
             connector->clean_buffers = true;
 
             connector->send_break = true;
@@ -197,7 +197,7 @@ void *uucico_thread(void *conn){
             exit(1);
         }
 #endif
-        char shell[] = "/usr/sbin/uucico";
+        char shell[] = UUCICO_PATH;
 
 //        setenv("LOGNAME", user, 1);
 //        setenv("USER", user, 1);

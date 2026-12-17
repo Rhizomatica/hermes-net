@@ -68,7 +68,7 @@ def check_call(p, name):
 
 
 control_listener, data_listener, base = listeners()
-args = ["./uucpd", "-r", "vara", "-o", "none", "-a", "127.0.0.1",
+args = ["./uucpd-session-test", "-r", "vara", "-o", "none", "-a", "127.0.0.1",
         "-p", str(base), "-c", "TEST"]
 assert subprocess.run(["./uuport"], timeout=3).returncode != 0
 daemon = subprocess.Popen(args)
@@ -79,6 +79,50 @@ data.settimeout(6)
 for line in [b"MYCALL TEST", b"LISTEN ON", b"PUBLIC OFF", b"COMPRESSION OFF", b"BW2300"]:
     command(line)
 assert subprocess.run(args, timeout=3).returncode != 0, "second daemon admitted"
+
+# A local EOF must deliver the UUCP shutdown sequence before hanging up.
+# Cover the called child exiting and an outgoing caller closing its pipe.
+ctl.sendall(b"CONNECTED REMOTE TEST 2300\r")
+assert data.recv(5, socket.MSG_WAITALL) == b"Shere"
+ctl.sendall(b"CONNECTED REMOTE TEST 2300\r")  # repeated notification
+data.sendall(b"finish\n")
+assert data.recv(6, socket.MSG_WAITALL) == b"OOOOOO", "called child's final bytes lost"
+command(b"DISCONNECT")
+ctl.sendall(b"DISCONNECTED\r")
+
+outgoing = caller("LOCAL")
+check_call(outgoing, b"LOCAL")
+outgoing.stdin.write(b"OOOOOO")
+outgoing.stdin.close()
+assert outgoing.wait(timeout=4) == 0
+assert data.recv(6, socket.MSG_WAITALL) == b"OOOOOO", "outgoing final bytes lost"
+command(b"DISCONNECT")
+ctl.sendall(b"DISCONNECTED\r")
+
+# Keep the last chunk under backpressure past local EOF. It must still be
+# delivered if BUFFER clears, but discarded on a peer disconnect or a
+# rejected call. A leaked tail would precede the next call's first payload.
+for event in ("resume", "peer_close", "new_call"):
+    held = caller("HELD")
+    check_call(held, b"HELD")
+    ctl.sendall(b"BUFFER 8192\r")
+    time.sleep(0.2)
+    held.stdin.write(b"tail")
+    held.stdin.close()
+    assert held.wait(timeout=4) == 0
+    assert not select.select([ctl, data], [], [], 1.1)[0], "premature send or disconnect"
+    if event == "peer_close":
+        ctl.sendall(b"DISCONNECTED\rBUFFER 0\r")
+    elif event == "new_call":
+        ctl.sendall(b"CONNECTED OTHER TEST 2300\rBUFFER 0\r")
+        command(b"DISCONNECT")
+        assert not select.select([data], [], [], 1.2)[0], "sent old tail to rejected caller"
+        ctl.sendall(b"DISCONNECTED\r")
+    else:
+        ctl.sendall(b"BUFFER 0\r")
+        assert data.recv(4, socket.MSG_WAITALL) == b"tail"
+        command(b"DISCONNECT")
+        ctl.sendall(b"DISCONNECTED\r")
 
 first = caller("FIRST")
 check_call(first, b"FIRST")
