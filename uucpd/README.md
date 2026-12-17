@@ -12,6 +12,35 @@ UUCPD is the daemon which keeps connected to ARDOP or VARA modem and properly
 UUPORT is the command invoked by UUCICO (using port type = pipe) when
 initiating a call (uucico master mode). Communication between uuport and uucpd is done over shared memory.
 
+## Session handoff
+
+Upgrade `uucpd` and `uuport` together with the old daemon and bridges stopped.
+The shared connector layout is unchanged. Older binaries do not participate
+in the session lock. Only `uucpd` creates the two-semaphore set at key 66670.
+A live daemon or surviving bridge prevents another daemon from replacing the
+buffers. An older experimental one-slot set must be removed with all users
+stopped.
+
+An outgoing `uuport` waits up to 60 seconds for the previous session to finish.
+On VARA and Mercury, local shutdown gives the transmit queue up to 3 seconds
+from the start of cleanup to send the last UUCP bytes, including any partially
+sent chunk. The daemon allows 1 second after the last socket write before
+requesting DISCONNECT. This allows time for the modem to read the data but
+does not guarantee delivery over the air. If the modem stays blocked, the
+daemon logs how many bytes it discards.
+
+A peer disconnect or a new connection rejected during cleanup stops the old
+transmission immediately. After requesting DISCONNECT, cleanup waits up to
+90 seconds for DISCONNECTED, drains the data socket and resets the rings
+before admitting the next caller.
+
+On Linux, `make check-session` runs a loopback test in private IPC and PID
+namespaces. It needs Python 3 and permission to run `unshare -Uripf --mount-proc`.
+The test daemon runs a stand-in for the called `uucico`. The test checks final
+bytes in both directions, backpressure, stale data and daemon restarts.
+Use `make check-session SESSION_FLAGS=--watchdog` to exercise the 60-second
+bridge wait and the 90-second disconnect watchdog.
+
 ## UUCPD Usage
 
 Rhizomatica's uucpd version 0.3 by Rafael Diniz -  rafael (AT) rhizomatica (DOT) org

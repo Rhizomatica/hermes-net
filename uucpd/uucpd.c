@@ -232,17 +232,30 @@ int main (int argc, char *argv[])
         exit(EXIT_FAILURE);
     }
 
+    /* Claim startup BEFORE replacing any shared connector/rings. Refuse a
+     * restart while a surviving bridge or daemon still owns its claim. */
+    if (!bridge_startup(SYSV_SEM_KEY_BRIDGE)) {
+        fprintf(stderr, "Bridge/daemon still active or semaphore unavailable; refusing startup.\n");
+        return EXIT_FAILURE;
+    }
+
     if (shm_is_created(SYSV_SHM_KEY_STR, sizeof(rhizo_conn)))
     {
         fprintf(stderr, "Connector SHM is already created!\nDestroying it and creating again.\n");
         shm_destroy(SYSV_SHM_KEY_STR, sizeof(rhizo_conn));
     }
-    shm_create(SYSV_SHM_KEY_STR, sizeof(rhizo_conn));
+    if (!shm_create(SYSV_SHM_KEY_STR, sizeof(rhizo_conn))) {
+        perror("Creating connector SHM");
+        return EXIT_FAILURE;
+    }
 
     connector = shm_attach(SYSV_SHM_KEY_STR, sizeof(rhizo_conn));
     tmp_conn = connector;
 
-    initialize_connector(connector);
+    if (!connector || !initialize_connector(connector)) {
+        fprintf(stderr, "Connector initialization failed.\n");
+        return EXIT_FAILURE;
+    }
 
     int opt;
     while ((opt = getopt(argc, argv, "hlFmc:d:p:a:t:f:o:r:s:")) != -1)
@@ -352,6 +365,7 @@ int main (int argc, char *argv[])
     pthread_t tid;
     pthread_create(&tid, NULL, uucico_thread, (void *) connector);
 
+    bridge_release(); /* Configuration and rings ready. Keep the daemon slot. */
     modem_thread((void *) connector);
     fprintf(stderr, "Modem connection lost.\n");
 

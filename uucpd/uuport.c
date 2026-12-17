@@ -37,6 +37,7 @@
 #include <stdbool.h>
 #include <unistd.h>
 #include <signal.h>
+#include <time.h>
 #include <poll.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -49,11 +50,10 @@
 #include "shm.h"
 #include "circular_buffer.h"
 
-rhizo_conn *connector_aux = NULL;
 FILE *log_fd;
 atomic_bool running_read;
 atomic_bool running_write;
-atomic_bool started; // past the wait for the session before
+static atomic_bool stop_requested;
 
 // How long uucico's line may wait for the link to come up.  Only a backstop:
 // a connect the modem gives up on reaches uucpd as DISCONNECTED and ends this
@@ -71,8 +71,7 @@ void *read_thread(void *conn)
     int bytes_written = 0;
     int timeout_counter = TIMEOUT;
 
-    running_read = true;
-    while (running_read && (connector->shutdown == false))
+    while (running_read && !stop_requested && !connector->shutdown && !connector->clean_buffers)
     {
         if (connector->connected == false)
         {
@@ -98,24 +97,27 @@ void *read_thread(void *conn)
         if (bytes_to_read > BUFFER_SIZE)
             bytes_to_read = BUFFER_SIZE;
 
-        circular_buf_get_range(connector->out_buffer_p, buffer, bytes_to_read);
+        if (circular_buf_get_range(connector->out_buffer_p, buffer, bytes_to_read) != 0)
+            continue;
 
-        bytes_written = write(1, buffer, bytes_to_read);
+        /* Nonblocking output lets retirement stop a backpressured bridge. */
+        int offset = 0;
+        while (offset < bytes_to_read && !stop_requested &&
+               !connector->shutdown && !connector->clean_buffers) {
+            bytes_written = write(1, buffer + offset, bytes_to_read - offset);
+            if (bytes_written > 0) {
+                offset += bytes_written;
+            } else if (bytes_written < 0 &&
+                       (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                usleep(10000);
+            } else {
+                running_read = false;
+                break;
+            }
+        }
+        bytes_written = offset;
 
 //        fprintf(log_fd, "uuport: %d bytes written to uucico\n", bytes_written);
-
-        if (bytes_written != bytes_to_read)
-        {
-            fprintf(log_fd, "read_thread: bytes_written: %d != bytes_read: %d.\n", bytes_written, bytes_to_read);
-            running_read = false;
-            continue;
-        }
-        if (bytes_written == -1)
-        {
-            fprintf(log_fd, "read_thread: write() error no: %d\n", errno);
-            running_read = false;
-            continue;
-        }
 
     }
 //    connector->session_counter_read++;
@@ -131,8 +133,7 @@ void *write_thread(void *conn)
     int bytes_to_read = 0;
     int bytes_read = 0;
 
-    running_write = true;
-    while(running_write && (connector->shutdown == false))
+    while(running_write && !stop_requested && !connector->shutdown)
     {
         if (connector->clean_buffers == true)
         {
@@ -154,6 +155,10 @@ void *write_thread(void *conn)
 
         // fprintf(log_fd, "uuport: %d bytes read from uucico\n", bytes_read);
 
+        if (bytes_read < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            usleep(100000);
+            continue;
+        }
         if (bytes_read == -1)
         {
             fprintf(log_fd, "write_thread: Error in read(), errno: %d\n", errno);
@@ -167,11 +172,14 @@ void *write_thread(void *conn)
             continue;
         }
 
-        while (circular_buf_free_size(connector->in_buffer_p) < bytes_read)
+        while (running_write && !stop_requested && !connector->shutdown &&
+               !connector->clean_buffers && circular_buf_free_size(connector->in_buffer_p) < bytes_read)
         {
             fprintf(log_fd, "Buffer full!\n");
             usleep(100000);
         }
+        if (!running_write || stop_requested || connector->shutdown || connector->clean_buffers)
+            break;
         circular_buf_put_range(connector->in_buffer_p, buffer, bytes_read);
     }
 
@@ -182,39 +190,56 @@ void *write_thread(void *conn)
 }
 
 void finish(int s){
-
-    if (s == SIGPIPE){
-        fprintf(log_fd, "\nSIGPIPE: Doing nothing.\n");
-        return;
-    }
-
-    if (s == SIGINT)
-        fprintf(log_fd, "\nSIGINT: Exiting.\n");
-
-    if (s == SIGTERM)
-        fprintf(log_fd, "\nSIGTERM: Exiting.\n");
-
-    if (s == SIGQUIT)
-        fprintf(log_fd, "\nSIGQUIT: Exiting.\n");
-
-    if (s == SIGHUP)
-    {
-        fprintf(log_fd, "\nSIGHUP: running shutdown...\n");
-        running_write = false;
-        running_read = false;
-        fflush(log_fd);
-        sleep(1);
-    }
-
-    // some house keeping here?  Only for a session of ours: one still
-    // waiting for the link would end another uucico's session.
-    if (connector_aux && started)
-        connector_aux->clean_buffers = true;
-
-    fclose(log_fd);
-    exit(EXIT_SUCCESS);
+    /* Never exit while either thread can own a shared ring's spinlock. */
+    if (s != SIGPIPE)
+        stop_requested = 1;
 }
 
+
+/* A reciprocal call can start while the modem is still tearing down the
+ * last one. Never sleep holding the bridge or retain a mapping across a
+ * daemon restart. A waiter must leave the previous session untouched. */
+static rhizo_conn *wait_for_bridge(void)
+{
+    if (!bridge_open(SYSV_SEM_KEY_BRIDGE)) {
+        perror("uuport: cannot open uucpd bridge");
+        return NULL;
+    }
+    struct timespec deadline, now;
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) < 0)
+        return NULL;
+    deadline.tv_sec += 60;
+    while (!stop_requested) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+            return NULL;
+        if (now.tv_sec > deadline.tv_sec ||
+            (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+            fprintf(stderr, "uuport: link still busy after 60 seconds.\n");
+            return NULL;
+        }
+        if (bridge_claim()) {
+            rhizo_conn *conn = shm_attach(SYSV_SHM_KEY_STR, sizeof(*conn));
+            if (!conn) {
+                perror("uuport: cannot attach connector");
+                bridge_release();
+                return NULL;
+            }
+            bool stopped = conn->shutdown || stop_requested;
+            if (!stopped && !conn->clean_buffers && !conn->uucico_active &&
+                !conn->connected && !conn->waiting_for_connection)
+                return conn;
+            shmdt(conn);
+            bridge_release();
+            if (stopped)
+                return NULL;
+        } else if (errno != EAGAIN && errno != EINTR) {
+            perror("uuport: cannot claim bridge");
+            return NULL;
+        }
+        usleep(100000);
+    }
+    return NULL;
+}
 
 int main (int argc, char *argv[])
 {
@@ -263,24 +288,12 @@ int main (int argc, char *argv[])
         }
     }
 
-    if (shm_is_created(SYSV_SHM_KEY_STR, sizeof(rhizo_conn)) == false)
-    {
-        fprintf(stderr, "Connector SHM not created. Is uuardopd running?\n");
+    connector = wait_for_bridge();
+    if (!connector)
         return EXIT_FAILURE;
-    }
-    connector = shm_attach(SYSV_SHM_KEY_STR, sizeof(rhizo_conn));
-
-    if (connector->shutdown == true)
-    {
-        fprintf(stderr, "uuardopd is in shutdown state. Exiting.\n");
-        return EXIT_FAILURE;
-    }
 
     connector->in_buffer_p = circular_buf_connect_shm(INTERNAL_BUFFER_SIZE, SYSV_SHM_KEY_IB);
     connector->out_buffer_p = circular_buf_connect_shm(INTERNAL_BUFFER_SIZE, SYSV_SHM_KEY_OB);
-
-    // for signal() use
-    connector_aux = connector;
 
     if (log_file[0])
     {
@@ -297,41 +310,30 @@ int main (int argc, char *argv[])
         log_fd = stderr;
     }
 
-    // The session before may still be ending: its uucico just exited and
-    // uucpd has not yet sent DISCONNECT and reset the buffers (2-3 s).  Its
-    // last bytes ("OOOOOO") are still in out_buffer, and a uuport running
-    // while clean_buffers is set stops at once ("Line disconnected").  Start
-    // once that is done, waiting no longer than the link may take to come up.
-    // A called session (uucico_active) holds the link for its whole length:
-    // give up rather than run inside it, and leave it alone (started).
-    int wait_counter = TIMEOUT * 10;
-    while ((connector->clean_buffers || connector->uucico_active) && wait_counter--)
-        usleep(100000); // 0.1s
-    if (connector->clean_buffers || connector->uucico_active)
-    {
-        fprintf(log_fd, "uuport: another session still holds the link. Exiting.\n");
-        fclose(log_fd);
-        return EXIT_FAILURE;
-    }
-    started = true;
-
     if (remote_system[0])
     {
         strcpy(connector->remote_call_sign, remote_system);
     }
 
     pthread_t tid;
-    pthread_create(&tid, NULL, write_thread, (void *) connector);
-
-    read_thread(connector);
+    int result = EXIT_FAILURE;
+    int input_flags = fcntl(0, F_GETFL), output_flags = fcntl(1, F_GETFL);
+    /* The writer may see EOF before read_thread even starts. */
+    running_read = true;
+    running_write = true;
+    if (input_flags >= 0 && output_flags >= 0 &&
+        fcntl(0, F_SETFL, input_flags | O_NONBLOCK) == 0 &&
+        fcntl(1, F_SETFL, output_flags | O_NONBLOCK) == 0 &&
+        pthread_create(&tid, NULL, write_thread, (void *) connector) == 0) {
+        read_thread(connector);
+        running_write = false;
+        pthread_join(tid, NULL);
+        result = EXIT_SUCCESS;
+    }
 
     connector->clean_buffers = true;
-
-    // workaround... as write_thread blocks in fd 0...
+    /* This acknowledgment is the last shared-state write of this bridge. */
+    bridge_release();
     fclose(log_fd);
-    return EXIT_SUCCESS;
-
-    // correct should be this...
-    pthread_join(tid, NULL);
-    return EXIT_SUCCESS;
+    return result;
 }
